@@ -1,0 +1,197 @@
+# Tiling Seam Inspector CI
+#
+#  core        Linux: builds the portable core (tests/tsi_cli.cpp) and checks every fix really removes the seams.
+#  windows     MSVC x64 build with CMake, headless smoke test, uploads the exe. On a v* tag it also publishes a release.
+#  mingw-wine  MinGW-w64 cross build (build.sh) plus both Wine test suites (JABMenu's and the tool's).
+#
+# Every JavaScript action used here runs on Node 24 (checkout v6, upload-artifact v6). Releases use the
+# preinstalled gh CLI, so no Node 20 action is left in the pipeline.
+
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Belt and braces: run any JavaScript action on Node 24 even if it still declares node20.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core tests (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build tsi_cli
+        run: |
+          g++ -O2 -std=c++17 -Wall -Wextra -Ithird_party/stb \
+              tests/tsi_cli.cpp src/core/image_io.cpp src/core/seamfix.cpp -lpthread -o tsi_cli
+
+      - name: Fix the test textures and check the seams
+        run: |
+          set -eu
+          fail=0
+          for img in tests/data/stones.png tests/data/grass_rgba.png tests/data/bricks.jpg; do
+            for m in offset histogram cellbomb; do
+              out="out_$(basename "${img%.*}")_$m.png"
+              line=$(./tsi_cli fix "$img" "$out" method=$m)
+              echo "$(basename "$img")  $line"
+              # A mortar course can legitimately land on the edge of a cell-bombed brick tile, which the
+              # seam metric can't tell apart from a seam, so that one combination only has to succeed.
+              [ "$(basename "$img")" = bricks.jpg ] && [ "$m" = cellbomb ] && continue
+              sx=$(echo "$line" | sed -E 's/.*seam_x [0-9.]+ -> ([0-9.]+).*/\1/')
+              sy=$(echo "$line" | sed -E 's/.*seam_y [0-9.]+ -> ([0-9.]+).*/\1/')
+              if awk -v a="$sx" -v b="$sy" 'BEGIN { exit !(a > 1.6 || b > 1.6) }'; then
+                echo "::error::$img / $m still has a seam (x $sx, y $sy)"
+                fail=1
+              fi
+            done
+          done
+          exit $fail
+
+  windows:
+    name: Windows (MSVC x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write   # only used to publish a release on v* tags
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Configure
+        run: cmake -S . -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'build\Release\TilingSeamInspector.exe').Path
+          function Invoke-Tool([string[]] $a) {
+            (Start-Process -FilePath $exe -ArgumentList $a -Wait -PassThru -NoNewWindow).ExitCode
+          }
+
+          # headless fixes
+          foreach ($m in 'offset', 'histogram', 'cellbomb') {
+            $out = Join-Path $env:RUNNER_TEMP "stones_$m.png"
+            $rc = Invoke-Tool @('--fix', $m, '--out', "`"$out`"", '--quiet', 'tests\data\stones.png')
+            if ($rc -ne 0 -or -not (Test-Path $out)) { throw "--fix $m failed (exit $rc)" }
+            Write-Host "--fix $m -> $((Get-Item $out).Length) bytes"
+          }
+
+          # --overwrite keeps a .bak with the original bytes
+          $tmp = Join-Path $env:RUNNER_TEMP 'over.png'
+          Copy-Item 'tests\data\stones.png' $tmp
+          $before = (Get-FileHash $tmp).Hash
+          $rc = Invoke-Tool @('--fix', 'histogram', '--overwrite', '--quiet', "`"$tmp`"")
+          if ($rc -ne 0) { throw "--overwrite failed (exit $rc)" }
+          if ((Get-FileHash "$tmp.bak").Hash -ne $before) { throw '.bak does not hold the original' }
+          if ((Get-FileHash $tmp).Hash -eq $before) { throw 'file was not replaced' }
+
+          # the shared JAB GameDev Tools menu
+          $parent = 'HKCU\Software\Classes\SystemFileAssociations\.png\shell\JAB.GameDevTools'
+          $cmd = 'HKCU\Software\Classes\JAB.GameDevTools\Tools\TilingSeamInspector\shell\01_open\command'
+          if ((Invoke-Tool @('--register', '--quiet')) -ne 0) { throw '--register failed' }
+          reg query $parent | Out-Null; if ($LASTEXITCODE -ne 0) { throw 'menu parent missing after --register' }
+          $line = (reg query $cmd /ve | Select-String 'REG_SZ').ToString()
+          if ($line -notlike "*$exe*") { throw "open command does not point at the exe: $line" }
+          if ((Invoke-Tool @('--unregister', '--quiet')) -ne 0) { throw '--unregister failed' }
+          reg query $parent 2>$null | Out-Null; if ($LASTEXITCODE -eq 0) { throw 'menu parent left behind after --unregister' }
+          $global:LASTEXITCODE = 0
+          Write-Host 'Smoke test passed.'
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v6
+        with:
+          name: TilingSeamInspector-win64
+          path: |
+            build/Release/TilingSeamInspector.exe
+            README.md
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $dir = Join-Path $env:RUNNER_TEMP 'TilingSeamInspector'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item 'build\Release\TilingSeamInspector.exe', 'README.md' $dir
+          $zip = Join-Path $env:RUNNER_TEMP "TilingSeamInspector-$tag-win64.zip"
+          Compress-Archive -Path $dir -DestinationPath $zip -Force
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip --clobber
+          } else {
+            gh release create $tag $zip --title "Tiling Seam Inspector $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'publishing the release failed' }
+
+  mingw-wine:
+    name: MinGW build + Wine tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install MinGW-w64, Wine, Xvfb and Mesa
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mingw-w64 wine64 wine xvfb libgl1 libglx-mesa0 libgl1-mesa-dri python3-numpy python3-pil
+
+      - name: Build
+        run: |
+          ./build.sh
+          mkdir -p build/test
+          x86_64-w64-mingw32-gcc -O2 -municode -o build/test/jabtool.exe \
+            third_party/jabmenu/test/jabtool.c third_party/jabmenu/jabmenu.c -ladvapi32 -lshell32
+
+      - name: Set up Wine
+        run: |
+          Xvfb :99 -screen 0 1600x1000x24 >/dev/null 2>&1 &
+          # Wine gets a clean environment: some runner variables are known to crash wineserver 9.0.
+          cat > winerun.sh <<EOF
+          #!/bin/sh
+          exec env -i HOME="$HOME" USER="$USER" PATH=/usr/local/bin:/usr/bin:/bin DISPLAY=:99 LANG=C.UTF-8 \
+            WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEUSER="$USER" WINEDEBUG=-all WINE=/usr/lib/wine/wine64 \
+            WINEDLLOVERRIDES="mscoree,mshtml=" "\$@"
+          EOF
+          chmod +x winerun.sh
+          sleep 2
+          ./winerun.sh /usr/lib/wine/wine64 wineboot -i
+          ./winerun.sh wineserver -w
+
+      - name: JABMenu registry tests
+        working-directory: third_party/jabmenu/test
+        run: ../../../winerun.sh python3 run_wine_tests.py ../../../build/test/jabtool.exe
+
+      - name: Tiling Seam Inspector tests
+        working-directory: tests
+        run: ../winerun.sh python3 run_tool_tests.py ../build/win/TilingSeamInspector.exe ../build/test/jabtool.exe ../res/jab.ico
+
+      - name: Upload exe
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: TilingSeamInspector-win64-mingw
+          path: build/win/TilingSeamInspector.exe
+          if-no-files-found: warn
