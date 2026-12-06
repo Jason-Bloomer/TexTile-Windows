@@ -1,0 +1,4 @@
+Roboto Medium (embedded in src/app/font_roboto.h as compressed data, used when Segoe UI is not installed)
+Copyright 2011 Google Inc. All Rights Reserved.
+Licensed under the Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
+Source: https://fonts.google.com/specimen/Roboto (via Dear ImGui's misc/fonts)
